@@ -446,7 +446,6 @@ fn random_state_with_retries(
         extra_headers: BTreeMap::new(),
         extra_body: BTreeMap::new(),
         max_retries,
-        responses_reasoning: switchyard_llm_client::ResponsesReasoningPolicy::default(),
     });
     let target_models = routes
         .iter()
