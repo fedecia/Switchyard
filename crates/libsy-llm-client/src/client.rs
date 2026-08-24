@@ -229,6 +229,7 @@ impl TranslatingLlmClient {
         if matches!(backend, Backend::Anthropic(_)) {
             strip_anthropic_incompatible_fields(&mut body);
             strip_unsigned_thinking_blocks(&mut body);
+            yield_effort_to_target_pin(&mut body, backend.extra_body());
         }
         if matches!(backend, Backend::OpenAiResponses(_)) {
             self.model_to_config
@@ -719,6 +720,27 @@ fn strip_anthropic_incompatible_fields(body: &mut Value) {
     }
 }
 
+// The key an Anthropic caller carries its reasoning effort in.
+const EFFORT_KEY: &str = "output_config";
+
+// Lets a target's pinned effort win over the caller's.
+//
+// `merge_extra_body` only fills absent keys, so a pin normally abstains: Claude Code
+// sends `output_config.effort` on every request and occupies the key. A stage router
+// carries per-tier PROMPTS but no per-tier effort, so that left no way at all to run
+// the capable tier at a different effort from the rest of the session.
+//
+// Removing the caller's field first makes the pin authoritative, and only for a target
+// that opted in by pinning it. A target with no pin changes nothing.
+fn yield_effort_to_target_pin(body: &mut Value, extra_body: &BTreeMap<String, Value>) {
+    if !extra_body.contains_key(EFFORT_KEY) {
+        return;
+    }
+    if let Value::Object(object) = body {
+        object.remove(EFFORT_KEY);
+    }
+}
+
 // Removes replayed `thinking` blocks that carry no signature.
 //
 // Anthropic requires signed thinking blocks on replay. A router can serve earlier
@@ -921,6 +943,19 @@ mod tests {
         vec![ModelConfig::new(
             "claude",
             Backend::Anthropic(config(base_url)),
+            None,
+        )]
+    }
+
+    fn anthropic_map_with_extra_body(
+        base_url: &str,
+        extra_body: BTreeMap<String, Value>,
+    ) -> Vec<ModelConfig> {
+        let mut backend = config(base_url);
+        backend.extra_body = extra_body;
+        vec![ModelConfig::new(
+            "claude",
+            Backend::Anthropic(backend),
             None,
         )]
     }
@@ -1484,6 +1519,98 @@ mod tests {
                 ]},
                 {"role": "user", "content": "continue"}
             ]
+        });
+
+        client
+            .call_rewrite_model_raw(
+                raw,
+                None,
+                Some(&ModelId::from("claude")),
+                WireFormat::AnthropicMessages,
+            )
+            .await?;
+        Ok(())
+    }
+
+    // A target that pins `output_config` wants that effort, not the caller's.
+    //
+    // `merge_extra_body` only fills absent keys, so the pin would otherwise abstain
+    // against Claude Code, which sends `output_config.effort` on every request. That
+    // left no way to run one tier at a different effort from the rest of a session.
+    #[tokio::test]
+    async fn an_anthropic_target_effort_pin_beats_the_caller()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(wiremock::matchers::body_partial_json(json!({
+                "output_config": {"effort": "xhigh"}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            })))
+            .mount(&server)
+            .await;
+
+        let extra_body = BTreeMap::from([(
+            "output_config".to_string(),
+            json!({"effort": "xhigh"}),
+        )]);
+        let client =
+            TranslatingLlmClient::new(&anthropic_map_with_extra_body(&server.uri(), extra_body))?;
+        let raw = json!({
+            "model": "client-facing",
+            "max_tokens": 7,
+            "output_config": {"effort": "medium"},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+
+        client
+            .call_rewrite_model_raw(
+                raw,
+                None,
+                Some(&ModelId::from("claude")),
+                WireFormat::AnthropicMessages,
+            )
+            .await?;
+        Ok(())
+    }
+
+    // Without a pin the caller still owns its effort. Only a target that opts in by
+    // pinning `output_config` takes it away.
+    #[tokio::test]
+    async fn an_anthropic_caller_keeps_its_effort_without_a_target_pin()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(wiremock::matchers::body_partial_json(json!({
+                "output_config": {"effort": "medium"}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            })))
+            .mount(&server)
+            .await;
+
+        let client = TranslatingLlmClient::new(&anthropic_map(&server.uri()))?;
+        let raw = json!({
+            "model": "client-facing",
+            "max_tokens": 7,
+            "output_config": {"effort": "medium"},
+            "messages": [{"role": "user", "content": "hi"}]
         });
 
         client
