@@ -338,7 +338,9 @@ pub fn score_signal(signal: &ToolSignals) -> ScoreResult {
 /// say. Fires on a critical error or a compacted context.
 fn should_escalate(signal: &ToolSignals) -> bool {
     // Compaction wipes the accumulated signals, so a task that had escalated
-    // would snap back to efficient — a context big enough to overflow belongs capable.
+    // would snap back to efficient — a context big enough to overflow belongs
+    // capable. The flag covers only the turns until those signals rebuild; past
+    // that the scorer has real signals again and this must not keep firing.
     if signal.compacted {
         return true;
     }

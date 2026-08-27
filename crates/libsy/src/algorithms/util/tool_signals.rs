@@ -237,11 +237,15 @@ pub struct ToolSignals {
     /// tool results into fewer messages than OpenAI-chat), so gates keyed on it are
     /// approximate across request origins.
     pub turn_depth: u32,
-    /// The request carries a context-compaction summary (the agent's context was
-    /// summarised after overflowing). Compaction resets the router's accumulated
-    /// signals, so a task that was on the strong tier de-escalates back to weak — the
-    /// picker uses this to force + hold the strong tier. Self-latching: the summary
-    /// stays in the context prefix on every subsequent turn.
+    /// The request carries a **recent** context-compaction summary (the agent's
+    /// context was summarised after overflowing). Compaction resets the router's
+    /// accumulated signals, so a task that was on the strong tier de-escalates back
+    /// to weak — the picker uses this to force the strong tier across that gap.
+    ///
+    /// True only while fewer than one recent window of tool calls have followed the
+    /// latest summary. The summary itself never leaves the context prefix, so a flag
+    /// that merely records its presence self-latches: one overflow then bills the
+    /// strong tier for every later turn of the session, whatever the signals say.
     pub compacted: bool,
 }
 
@@ -343,7 +347,9 @@ fn extract_tool_signals_with_window(request: &Request, recent_window: usize) -> 
     let messages = &request.llm_request.messages;
     let mut tool_texts: Vec<String> = Vec::new();
     let mut tool_calls: Vec<ObservedToolCall> = Vec::new();
-    let mut compacted = false;
+    // How much tool activity had happened when the latest compaction summary
+    // appeared. `None` means the conversation carries no summary at all.
+    let mut compacted_after: Option<usize> = None;
 
     for message in messages {
         for block in &message.content {
@@ -365,16 +371,24 @@ fn extract_tool_signals_with_window(request: &Request, recent_window: usize) -> 
                         tool_texts.push(text);
                     }
                 }
-                // Compaction is detected anywhere in the conversation: the summary
-                // stays in the prefix on every later turn, so this self-latches
-                // once it fires.
-                ContentBlock::Text { text } => {
-                    compacted |= text.to_lowercase().contains(COMPACTION_MARKER);
+                // The summary stays in the prefix for the rest of the session, so
+                // record WHERE the latest one is rather than only that one exists.
+                // Matching it anywhere self-latches, and the pin then outlives the
+                // gap it was meant to cover.
+                ContentBlock::Text { text } if text.to_lowercase().contains(COMPACTION_MARKER) => {
+                    compacted_after = Some(tool_calls.len());
                 }
                 _ => {}
             }
         }
     }
+
+    // The pin covers the gap while the wiped signals rebuild, so it lasts exactly
+    // as long as that gap: one recent window of tool activity after the summary.
+    // Past that the scorer reads populated signals again and can decide for itself.
+    let total_calls = tool_calls.len();
+    let compacted =
+        compacted_after.is_some_and(|at| total_calls.saturating_sub(at) < recent_window.max(1));
 
     let mut signal = build_signal(tool_texts, tool_calls, messages.len() as u32, recent_window);
     signal.compacted = compacted;
@@ -836,6 +850,49 @@ mod tests {
             bash("ls"),
         ]);
         assert!(ToolSignals::from_request(&request, None).compacted);
+    }
+
+    // The pin exists to cover the gap while the wiped signals rebuild, so it has
+    // to end when they have. The marker never leaves the prefix, so matching it
+    // anywhere self-latched: one compaction billed the capable tier for every
+    // later turn of the session, measured at 88% of calls against 61% before it.
+    #[test]
+    fn compaction_stops_pinning_once_the_signals_rebuild() {
+        let mut messages = vec![Message::text(
+            Role::User,
+            "This session is being continued from a previous conversation that ran out of context.",
+        )];
+        // One window's worth of tool activity after the summary: the signals the
+        // scorer reads are populated again, so the hard override must stand down.
+        for _ in 0..DEFAULT_RECENT_WINDOW {
+            messages.push(bash("ls"));
+            messages.push(tr("ok"));
+        }
+        let signal = ToolSignals::from_request(&with_messages(messages), None);
+        assert!(
+            !signal.compacted,
+            "the pin must expire once a window of tool activity follows the summary"
+        );
+    }
+
+    #[test]
+    fn a_fresh_compaction_re_arms_the_pin() {
+        let mut messages = vec![Message::text(
+            Role::User,
+            "This session is being continued from a previous conversation that ran out of context.",
+        )];
+        for _ in 0..(DEFAULT_RECENT_WINDOW * 2) {
+            messages.push(bash("ls"));
+            messages.push(tr("ok"));
+        }
+        // A session that overflows twice must be pinned again by the second one.
+        messages.push(Message::text(
+            Role::User,
+            "This session is being continued from a previous conversation that ran out of context.",
+        ));
+        messages.push(bash("ls"));
+        let signal = ToolSignals::from_request(&with_messages(messages), None);
+        assert!(signal.compacted, "the later marker must re-arm the pin");
     }
 
     #[test]
