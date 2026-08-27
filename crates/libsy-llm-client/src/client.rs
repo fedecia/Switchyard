@@ -323,6 +323,11 @@ impl TranslatingLlmClient {
         let builder = client.post(url).json(body);
         let builder = forward_metadata_headers(builder, metadata);
         let builder = backend.apply_forwarded_auth(builder, metadata);
+        let builder = if let Some(session_id) = metadata.and_then(|m| m.session_id.as_deref()) {
+            builder.header("x-mtplx-session-id", session_id)
+        } else {
+            builder
+        };
         let builder = apply_extra_headers(builder, backend);
         let builder = backend.apply_auth(builder);
 
